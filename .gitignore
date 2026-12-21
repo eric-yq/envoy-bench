@@ -1,0 +1,9 @@
+# 白名单：repo 只保留代码文件和 README，其余一律忽略
+# 运行时生成的 state（含实例 ID / IP / 私钥路径）、results/、日志、.venv/、__pycache__/ 等都不会被提交
+# 新增代码文件时，在下面加一行 !<文件名>
+*
+!.gitignore
+!README.md
+!envoy_benchmark.sh
+!envoy_full_run.sh
+!envoy_bench_report.py

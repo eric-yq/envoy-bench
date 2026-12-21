@@ -654,11 +654,40 @@ sudo sysctl -w net.core.netdev_max_backlog=250000 >/dev/null
 sudo sysctl -w fs.file-max=2000000 >/dev/null
 printf "* soft nofile 1000000\n* hard nofile 1000000\n" | sudo tee /etc/security/limits.d/99-bench.conf >/dev/null
 '
-INSTALL_BASE='
-sudo dnf install -y docker python3-pip ethtool >/dev/null 2>&1
-sudo systemctl enable --now docker >/dev/null 2>&1
-command -v dool >/dev/null || sudo pip3 install dool >/dev/null 2>&1 || true
+# dool 安装（setup 和 check_dool 共用）。安装过程写入 /tmp/eb_dool_install.log，失败时 check_dool 会打印出来
+#   1) pip 安装固定版本，失败重试 3 次（python3-pip 没装上时先补装）
+#   2) pip 仍失败（PyPI 不可达等），改从 GitHub 下载同版本源码到 /opt/dool，用包装脚本启动
+#      不能用软链接：dool 按 abspath(__file__) 找 plugins/，软链接会导致 --top-cpu / --freespace 等插件加载不到
+DOOL_VERSION="${DOOL_VERSION:-1.3.8}"
+INSTALL_DOOL='
+export PATH=/usr/local/bin:$PATH
+eb_dool_ok() { command -v dool >/dev/null 2>&1 && dool --version >/dev/null 2>&1; }
+if ! eb_dool_ok; then
+  for i in 1 2 3; do
+    rpm -q python3-pip >/dev/null 2>&1 || sudo dnf install -y python3-pip >>/tmp/eb_dool_install.log 2>&1
+    if sudo pip3 install --timeout 30 --retries 5 "dool=='"${DOOL_VERSION}"'" >>/tmp/eb_dool_install.log 2>&1 && eb_dool_ok; then break; fi
+    echo "pip 安装 dool 第 $i 次失败" >>/tmp/eb_dool_install.log; sleep 10
+  done
+fi
+if ! eb_dool_ok; then
+  echo "pip 安装失败，改从 GitHub 下载 dool v'"${DOOL_VERSION}"'" >>/tmp/eb_dool_install.log
+  curl -sSfL -m120 --retry 3 -o /tmp/eb_dool.tgz https://github.com/scottchiefbaker/dool/archive/refs/tags/v'"${DOOL_VERSION}"'.tar.gz >>/tmp/eb_dool_install.log 2>&1 \
+    && sudo rm -rf /opt/dool && sudo mkdir -p /opt/dool \
+    && sudo tar xzf /tmp/eb_dool.tgz -C /opt/dool --strip-components=1 \
+    && printf "#!/bin/sh\nexec /usr/bin/python3 /opt/dool/dool \"\$@\"\n" | sudo tee /usr/local/bin/dool >/dev/null \
+    && sudo chmod 755 /usr/local/bin/dool >>/tmp/eb_dool_install.log 2>&1
+fi
+eb_dool_ok || echo "[WARN] dool 安装失败，见 /tmp/eb_dool_install.log" >&2
 '
+# 新实例刚启动时 cloud-init 可能还在运行（占用 dnf / rpm），先等它结束；dnf 失败重试，日志写入 /tmp/eb_install.log
+INSTALL_BASE='
+sudo cloud-init status --wait >/dev/null 2>&1 || true
+for i in 1 2 3 4 5; do
+  sudo dnf install -y docker python3-pip ethtool >>/tmp/eb_install.log 2>&1 && break
+  echo "dnf 第 $i 次失败" >>/tmp/eb_install.log; sleep 10
+done
+sudo systemctl enable --now docker >/dev/null 2>&1
+'"${INSTALL_DOOL}"
 
 gen_nginx_conf() {
 cat <<'EOF'
@@ -876,13 +905,16 @@ check_connectivity() {
 check_dool() {
   local role h bad=0
   while read -r role h; do
-    if rsh "$h" "command -v dool >/dev/null 2>&1 || sudo pip3 install -q dool >/dev/null 2>&1; dool --version >/dev/null 2>&1" </dev/null; then
-      log "dool 可用: ${role}"
+    # 已安装就直接通过；没装上则再跑一遍安装流程（pip 重试 + GitHub 兜底）
+    if rsh "$h" "${INSTALL_DOOL} eb_dool_ok" </dev/null 2>/dev/null; then
+      log "dool 可用: ${role} ($(rsh "$h" 'PATH=/usr/local/bin:$PATH; command -v dool' </dev/null 2>/dev/null))"
     else
-      warn "dool 不可用: ${role}"; bad=1
+      warn "dool 不可用: ${role}（${h}），安装日志最后 20 行："
+      rsh "$h" "tail -n 20 /tmp/eb_dool_install.log 2>/dev/null; echo '---- dnf 日志最后 5 行 ----'; tail -n 5 /tmp/eb_install.log 2>/dev/null" </dev/null 2>/dev/null | sed 's/^/    /' >&2 || true
+      bad=1
     fi
   done < <(all_hosts)
-  (( bad == 0 )) || die "部分机器没有 dool，请登录检查: sudo pip3 install dool"
+  (( bad == 0 )) || die "部分机器没有 dool，请登录查看 /tmp/eb_dool_install.log；修复后执行 ./envoy_benchmark.sh check"
 }
 
 mode_setup() {
