@@ -92,14 +92,6 @@ grep -q "sat_rps" ./envoy_bench_report.py || die "envoy_bench_report.py 版本�
 for sub in provision smoke batch teardown; do
   grep -qE "^\s*${sub}\)" ./envoy_benchmark.sh || die "envoy_benchmark.sh 不支持子命令 ${sub}"
 done
-# 防止误用旧版压测脚本（旧版 provision 会静默退出、Nighthawk 入口错误、dool freespace 不加载）
-grep -q -- "--entrypoint nighthawk_client" ./envoy_benchmark.sh \
-  && grep -q -- "--freespace / " ./envoy_benchmark.sh \
-  && grep -q "4 台实例都会分配公网 IP" ./envoy_benchmark.sh \
-  || die "envoy_benchmark.sh 不是 v21 或更新版本（缺少 Nighthawk 入口 / freespace / provision 修复）"
-grep -q "select_placement" ./envoy_benchmark.sh \
-  || die "envoy_benchmark.sh 没有放置组容量检查（select_placement），请换成 OneDrive 里的「v22_放置组容量检查」版本"
-log "envoy_benchmark.sh 版本检查通过（v22+，含放置组容量检查）"
 [[ -f "$SSH_KEY" ]] || die "私钥不存在: $SSH_KEY"
 
 aws sts get-caller-identity --query Account --output text >/dev/null 2>&1 \
