@@ -593,6 +593,7 @@ mode_swap_sut() {
   wait_ssh "$SSH_ENVOY"
   setup_envoy
   start_envoy 1
+  ensure_dool_on envoy "$SSH_ENVOY" || die "新 SUT ${SUT_TYPE} 上 dool 不可用（原因见上面的输出）"
   check_connectivity
 }
 
@@ -655,13 +656,22 @@ sudo sysctl -w fs.file-max=2000000 >/dev/null
 printf "* soft nofile 1000000\n* hard nofile 1000000\n" | sudo tee /etc/security/limits.d/99-bench.conf >/dev/null
 '
 # dool 安装（setup 和 check_dool 共用）。安装过程写入 /tmp/eb_dool_install.log，失败时 check_dool 会打印出来
+#   0) EB_DOOL_FORCE=1 时先卸载干净再装（check_dool 重试时使用）
 #   1) pip 安装固定版本，失败重试 3 次（python3-pip 没装上时先补装）
 #   2) pip 仍失败（PyPI 不可达等），改从 GitHub 下载同版本源码到 /opt/dool，用包装脚本启动
 #      不能用软链接：dool 按 abspath(__file__) 找 plugins/，软链接会导致 --top-cpu / --freespace 等插件加载不到
+# 健康检查 eb_dool_ok：用压测时的同一组插件实际采集 1 个样本，而不只是 dool --version
 DOOL_VERSION="${DOOL_VERSION:-1.3.8}"
+DOOL_ARGS="--nocolor --bytes --time --cpu --sys --mem --vm --net --net-packets --disk --io --disk-wait --top-cpu --top-io --freespace /"   # freespace 插件需要指定挂载点，否则不加载
 INSTALL_DOOL='
 export PATH=/usr/local/bin:$PATH
-eb_dool_ok() { command -v dool >/dev/null 2>&1 && dool --version >/dev/null 2>&1; }
+eb_dool_ok() { command -v dool >/dev/null 2>&1 && timeout 30 dool '"${DOOL_ARGS}"' 1 1 >/tmp/eb_dool_selftest.txt 2>&1; }
+if [ "${EB_DOOL_FORCE:-0}" = 1 ]; then
+  echo "==== $(date +%T) 强制重装 dool ====" >>/tmp/eb_dool_install.log
+  sudo pip3 uninstall -y dool >>/tmp/eb_dool_install.log 2>&1 || true
+  sudo rm -rf /opt/dool /usr/local/bin/dool
+  hash -r
+fi
 if ! eb_dool_ok; then
   for i in 1 2 3; do
     rpm -q python3-pip >/dev/null 2>&1 || sudo dnf install -y python3-pip >>/tmp/eb_dool_install.log 2>&1
@@ -678,6 +688,7 @@ if ! eb_dool_ok; then
     && sudo chmod 755 /usr/local/bin/dool >>/tmp/eb_dool_install.log 2>&1
 fi
 eb_dool_ok || echo "[WARN] dool 安装失败，见 /tmp/eb_dool_install.log" >&2
+true
 '
 # 新实例刚启动时 cloud-init 可能还在运行（占用 dnf / rpm），先等它结束；dnf 失败重试，日志写入 /tmp/eb_install.log
 INSTALL_BASE='
@@ -902,19 +913,45 @@ check_connectivity() {
     - 全是 000：LoadGen 到 Envoy 不通，检查安全组和 Envoy 容器是否在运行"
 }
 
-check_dool() {
-  local role h bad=0
-  while read -r role h; do
-    # 已安装就直接通过；没装上则再跑一遍安装流程（pip 重试 + GitHub 兜底）
-    if rsh "$h" "${INSTALL_DOOL} eb_dool_ok" </dev/null 2>/dev/null; then
-      log "dool 可用: ${role} ($(rsh "$h" 'PATH=/usr/local/bin:$PATH; command -v dool' </dev/null 2>/dev/null))"
+# 每台机器都要确认 dool 能实际采集数据才继续：失败就等待后重试，第 2 次起先卸载再重装
+# 每次失败都打印原因（SSH 连接失败、安装日志、dool 自检输出），不再丢弃 stderr
+DOOL_CHECK_RETRIES="${DOOL_CHECK_RETRIES:-5}"
+DOOL_RETRY_WAIT="${DOOL_RETRY_WAIT:-30}"
+ensure_dool_on() {  # $1 角色 $2 SSH 地址
+  local role=$1 h=$2 n out rc force
+  for n in $(seq 1 "$DOOL_CHECK_RETRIES"); do
+    force=0; (( n > 1 )) && force=1
+    if out=$(rsh "$h" "EB_DOOL_FORCE=${force}
+        ${INSTALL_DOOL}
+        if eb_dool_ok; then echo \"DOOL_OK \$(command -v dool)\"; exit 0; fi
+        echo '---- dool 自检输出 ----'; tail -n 10 /tmp/eb_dool_selftest.txt 2>/dev/null
+        echo '---- dool 安装日志最后 20 行 ----'; tail -n 20 /tmp/eb_dool_install.log 2>/dev/null
+        echo '---- dnf 日志最后 5 行 ----'; tail -n 5 /tmp/eb_install.log 2>/dev/null
+        exit 1" </dev/null 2>&1); then
+      log "dool 可用: ${role} ($(sed -n 's/^DOOL_OK //p' <<<"$out" | tail -1))"
+      return 0
     else
-      warn "dool 不可用: ${role}（${h}），安装日志最后 20 行："
-      rsh "$h" "tail -n 20 /tmp/eb_dool_install.log 2>/dev/null; echo '---- dnf 日志最后 5 行 ----'; tail -n 5 /tmp/eb_install.log 2>/dev/null" </dev/null 2>/dev/null | sed 's/^/    /' >&2 || true
-      bad=1
+      rc=$?
     fi
+    if (( rc == 255 )); then
+      warn "dool 检查第 ${n}/${DOOL_CHECK_RETRIES} 次: ${role}（${h}）SSH 连接失败："
+    else
+      warn "dool 检查第 ${n}/${DOOL_CHECK_RETRIES} 次: ${role}（${h}）dool 不可用（rc=${rc}）："
+    fi
+    tail -n 40 <<<"$out" | sed 's/^/    /' >&2
+    if (( n < DOOL_CHECK_RETRIES )); then
+      log "  ${DOOL_RETRY_WAIT}s 后重试（下次先卸载再重装）"; sleep "$DOOL_RETRY_WAIT"
+    fi
+  done
+  return 1
+}
+
+check_dool() {
+  local role h bad=()
+  while read -r role h; do
+    ensure_dool_on "$role" "$h" || bad+=("$role")
   done < <(all_hosts)
-  (( bad == 0 )) || die "部分机器没有 dool，请登录查看 /tmp/eb_dool_install.log；修复后执行 ./envoy_benchmark.sh check"
+  (( ${#bad[@]} == 0 )) || die "重试 ${DOOL_CHECK_RETRIES} 次后 dool 仍不可用: ${bad[*]}（原因见上面的输出）；修复后执行 ./envoy_benchmark.sh check"
 }
 
 mode_setup() {
@@ -981,7 +1018,7 @@ print(f"{ok/secs:.0f} {lat.get('p50',0):.3f} {lat.get('p99',0):.3f} {lat.get('p9
 PY
 }
 
-DOOL_CMD="dool --nocolor --bytes --time --cpu --sys --mem --vm --net --net-packets --disk --io --disk-wait --top-cpu --top-io --freespace / ${DOOL_INTERVAL}"   # freespace 插件需要指定挂载点，否则不加载
+DOOL_CMD="dool ${DOOL_ARGS} ${DOOL_INTERVAL}"
 
 all_hosts() {  # 打印 "角色 SSH地址" 列表
   echo "envoy $SSH_ENVOY"; echo "loadgen $SSH_LOADGEN"
